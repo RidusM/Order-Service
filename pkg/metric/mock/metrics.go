@@ -366,6 +366,18 @@ func (mr *MockKafkaMockRecorder) MessageProcessed(topic, partition any) *gomock.
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "MessageProcessed", reflect.TypeOf((*MockKafka)(nil).MessageProcessed), topic, partition)
 }
 
+// ObserveProcessing mocks base method.
+func (m *MockKafka) ObserveProcessing(topic string, partition int, result string, d time.Duration) {
+	m.ctrl.T.Helper()
+	m.ctrl.Call(m, "ObserveProcessing", topic, partition, result, d)
+}
+
+// ObserveProcessing indicates an expected call of ObserveProcessing.
+func (mr *MockKafkaMockRecorder) ObserveProcessing(topic, partition, result, d any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "ObserveProcessing", reflect.TypeOf((*MockKafka)(nil).ObserveProcessing), topic, partition, result, d)
+}
+
 // MockDLQ is a mock of DLQ interface.
 type MockDLQ struct {
 	ctrl     *gomock.Controller

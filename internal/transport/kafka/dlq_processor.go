@@ -74,7 +74,7 @@ func (p *DLQProcessor) processBatch(ctx context.Context) {
 
 	msg, err := p.dlqReader.ReadMessage(processCtx)
 	if err != nil {
-		if errors.Is(processCtx.Err(), context.Canceled) {
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return
 		}
 		p.log.Errorw("read dlq message", "error", err)

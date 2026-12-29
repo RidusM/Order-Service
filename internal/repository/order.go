@@ -84,7 +84,7 @@ func (dr *OrderRepository) GetByOrderUID(
 
 	query := dr.db.Builder.Select("*").
 		From(`"orders"`).
-		Where(squirrel.Eq{"order_uid": orderUID}).
+		Where(squirrel.Eq{columnOrderUID: orderUID}).
 		Limit(1)
 
 	sql, args, err := query.ToSql()

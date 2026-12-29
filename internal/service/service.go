@@ -203,6 +203,10 @@ func (os *OrderService) CreateOrder(
 		return nil, err
 	}
 
+	createdOrder.Delivery = order.Delivery
+	createdOrder.Payment = order.Payment
+	createdOrder.Items = order.Items
+
 	os.cache.Put(createdOrder.OrderUID, createdOrder, os.cacheTTL)
 
 	duration := time.Since(startTime)

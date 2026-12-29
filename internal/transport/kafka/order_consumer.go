@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"time"
 
 	"wbtest/internal/entity"
 	"wbtest/internal/service"
@@ -84,13 +85,16 @@ func (c *OrderConsumer) run(ctx context.Context) error {
 				continue
 			}
 
-			c.metric.MessageProcessed(msg.Topic, msg.Partition)
 			c.processMessage(ctx, msg)
 		}
 	}
 }
 
 func (c *OrderConsumer) processMessage(ctx context.Context, msg kafka.Message) {
+	const op = "transport.kafka.order_consumer.processMessage"
+
+	start := time.Now()
+
 	c.log.Infow("processing kafka message",
 		"topic", msg.Topic,
 		"partition", msg.Partition,
@@ -116,14 +120,24 @@ func (c *OrderConsumer) processMessage(ctx context.Context, msg kafka.Message) {
 				"payload_hash", sha256.Sum256(msg.Value),
 				"offset", msg.Offset,
 			)
-		} else {
-			c.log.Infow("message sent to DLQ after max retries",
-				"offset", msg.Offset,
-				"retry_count", c.dlq.MaxAttempts,
-			)
+			c.metric.MessageFailed(msg.Topic, msg.Partition, "dlq_send_failed")
+			c.metric.ObserveProcessing(msg.Topic, msg.Partition, "error", time.Since(start))
+			return
 		}
+
 		c.metric.MessageFailed(msg.Topic, msg.Partition, "retry_limit_exceeded")
+		c.metric.ObserveProcessing(msg.Topic, msg.Partition, "dlq", time.Since(start))
+
+		c.log.Infow("message sent to DLQ after max retries",
+			"op", op,
+			"offset", msg.Offset,
+			"retry_count", c.dlq.MaxAttempts,
+		)
+		return
 	}
+
+	c.metric.MessageProcessed(msg.Topic, msg.Partition)
+	c.metric.ObserveProcessing(msg.Topic, msg.Partition, "success", time.Since(start))
 }
 
 func (c *OrderConsumer) handleMessage(ctx context.Context, msg kafka.Message) error {

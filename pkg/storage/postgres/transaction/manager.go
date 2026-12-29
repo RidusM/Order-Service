@@ -91,7 +91,7 @@ func (tm *manager) ExecuteInTransaction(
 		}
 
 		return tx.Commit(ctx)
-	}, _defaultMaxAttempts)
+	}, tm.maxAttempts)
 }
 
 func (tm *manager) safelyRollback(ctx context.Context, tx pgx.Tx, operation string) {
@@ -122,31 +122,11 @@ func (tm *manager) withRetry(
 	}()
 
 	currentBackoff := _defaultBaseRetryDelay
-	for i := range maxAttempts {
-		//nolint:gosec
-		jitter := time.Duration(
-			rand.Int64N(int64(currentBackoff * _backoffMultiplier)),
-		)
-		if jitter > _defaultMaxRetryDelay {
-			jitter = _defaultMaxRetryDelay
-		}
 
-		tm.log.LogAttrs(ctx, logger.InfoLevel, "retrying transaction",
-			logger.String("operation", op),
-			logger.String("transaction", operation),
-			logger.Int("attempt", i+1),
-			logger.Int("max_attempts", maxAttempts),
-			logger.String("retry_after", jitter.String()),
-			logger.Any("error", lastErr),
-		)
-
-		timer := time.NewTimer(jitter)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
 			tm.metrics.IncrementFailures(operation)
-			return fmt.Errorf("%s: context canceled: %w", op, ctx.Err())
+			return fmt.Errorf("%s: context canceled: %w", op, err)
 		}
 
 		err := fn()
@@ -159,8 +139,39 @@ func (tm *manager) withRetry(
 			return err
 		}
 
-		tm.metrics.IncrementRetries(operation)
 		lastErr = err
+
+		if attempt == maxAttempts {
+			break
+		}
+
+		tm.metrics.IncrementRetries(operation)
+
+		//nolint:gosec
+		jitter := time.Duration(
+			rand.Int64N(int64(currentBackoff * _backoffMultiplier)),
+		)
+		if jitter > _defaultMaxRetryDelay {
+			jitter = _defaultMaxRetryDelay
+		}
+
+		tm.log.LogAttrs(ctx, logger.WarnLevel, "retrying transaction",
+			logger.String("operation", op),
+			logger.String("transaction", operation),
+			logger.Int("attempt", attempt),
+			logger.Int("max_attempts", maxAttempts),
+			logger.String("retry_after", jitter.String()),
+			logger.Any("error", lastErr),
+		)
+
+		timer := time.NewTimer(jitter)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+			tm.metrics.IncrementFailures(operation)
+			return fmt.Errorf("%s: context canceled: %w", op, ctx.Err())
+		}
 
 		nextBackoff := currentBackoff * _backoffMultiplier
 		if nextBackoff > _defaultMaxRetryDelay {
@@ -168,6 +179,7 @@ func (tm *manager) withRetry(
 		}
 		currentBackoff = nextBackoff
 	}
+
 	tm.metrics.IncrementFailures(operation)
 	return fmt.Errorf(
 		"%s: max attempts (%d) exceeded for %s: %w",

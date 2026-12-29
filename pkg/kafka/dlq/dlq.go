@@ -188,50 +188,48 @@ func ProcessWithRetry(
 	log logger.Logger,
 ) error {
 	const op = "kafka.dlq.ProcessWithRetry"
-	var err error
-	var attemptCount int
+
 	currentBackoff := dlq.baseRetryDelay
-	for attemptCount = 1; attemptCount <= dlq.MaxAttempts; attemptCount++ {
-		if err = ctx.Err(); err != nil {
+	var lastErr error
+
+	for attempt := 1; attempt <= dlq.MaxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("%s: context: %w", op, err)
 		}
-		//nolint:gosec
-		jitter := time.Duration(
-			rand.Int64N(int64(currentBackoff * _backoffMultiplier)),
+
+		lastErr = handler(ctx, msg)
+		if lastErr == nil {
+			return nil
+		}
+
+		if attempt == dlq.MaxAttempts {
+			break
+		}
+
+		log.LogAttrs(ctx, logger.WarnLevel, "message processing failed, will retry",
+			logger.String("op", op),
+			logger.Int64("offset", msg.Offset),
+			logger.Int("attempt", attempt),
+			logger.Any("error", lastErr),
 		)
+
+		//nolint:gosec
+		jitter := time.Duration(rand.Int64N(int64(currentBackoff)))
 		if jitter > dlq.maxRetryDelay {
 			jitter = dlq.maxRetryDelay
 		}
 
-		log.LogAttrs(ctx, logger.InfoLevel, "Retrying message processing",
-			logger.String("op", op),
-			logger.Int("attempt", attemptCount),
-			logger.String("retry_after", jitter.String()),
-			logger.Any("error", ctx.Err()),
-		)
 		select {
 		case <-time.After(jitter):
 		case <-ctx.Done():
 			return fmt.Errorf("%s: context done: %w", op, ctx.Err())
 		}
 
-		err = handler(ctx, msg)
-		if err == nil {
-			return nil
+		currentBackoff *= _backoffMultiplier
+		if currentBackoff > dlq.maxRetryDelay {
+			currentBackoff = dlq.maxRetryDelay
 		}
-
-		log.LogAttrs(ctx, logger.ErrorLevel, "message processing failed",
-			logger.String("op", op),
-			logger.Int64("offset", msg.Offset),
-			logger.Int("retry_count", attemptCount),
-			logger.Any("error", err),
-		)
-		nextBackoff := currentBackoff * _backoffMultiplier
-		if nextBackoff > dlq.maxRetryDelay {
-			nextBackoff = dlq.maxRetryDelay
-		}
-		currentBackoff = nextBackoff
 	}
 
-	return dlq.Send(ctx, msg, err, attemptCount-1)
+	return lastErr
 }

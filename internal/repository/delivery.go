@@ -14,6 +14,8 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+const columnOrderUID = "order_uid"
+
 type DeliveryRepository struct {
 	db *postgres.Postgres
 }
@@ -31,7 +33,7 @@ func (dr *DeliveryRepository) Create(
 	const op = "repository.delivery.Create"
 
 	query := dr.db.Builder.Insert("delivery").
-		Columns("order_uid", "name", "phone", "zip", "city", "address", "region", "email").
+		Columns(columnOrderUID, "name", "phone", "zip", "city", "address", "region", "email").
 		Values(
 			orderUID,
 			delivery.Name,
@@ -78,7 +80,7 @@ func (dr *DeliveryRepository) GetByOrderUID(
 
 	query := dr.db.Builder.Select("*").
 		From("delivery").
-		Where(squirrel.Eq{"order_uid": orderUID}).
+		Where(squirrel.Eq{columnOrderUID: orderUID}).
 		Limit(1)
 
 	sql, args, err := query.ToSql()

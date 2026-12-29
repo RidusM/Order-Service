@@ -19,7 +19,7 @@ func newCacheMetrics(registry *promRegistry) *cacheMetrics {
 			Name: "cache_hits_total",
 			Help: "Total number of cache hits",
 		},
-		[]string{"type"},
+		[]string{labelType},
 	)
 
 	misses := prometheus.NewCounterVec(
@@ -27,7 +27,7 @@ func newCacheMetrics(registry *promRegistry) *cacheMetrics {
 			Name: "cache_misses_total",
 			Help: "Total number of cache misses",
 		},
-		[]string{"type"},
+		[]string{labelType},
 	)
 
 	evictions := prometheus.NewCounterVec(
@@ -35,7 +35,7 @@ func newCacheMetrics(registry *promRegistry) *cacheMetrics {
 			Name: "cache_evictions_total",
 			Help: "Total number of cache evictions",
 		},
-		[]string{"type", "reason"},
+		[]string{labelType, labelReason},
 	)
 
 	size := prometheus.NewGaugeVec(
@@ -43,7 +43,7 @@ func newCacheMetrics(registry *promRegistry) *cacheMetrics {
 			Name: "cache_size",
 			Help: "Current size of the cache",
 		},
-		[]string{"type"},
+		[]string{labelType},
 	)
 
 	registry.registry.MustRegister(hits, misses, evictions, size)

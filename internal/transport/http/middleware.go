@@ -28,8 +28,10 @@ func (h *OrderHandler) loggingMiddleware() gin.HandlerFunc {
 		latency := time.Since(start)
 		statusCode := c.Writer.Status()
 		method := c.Request.Method
-		path := c.Request.URL.Path
-
+		path := c.FullPath()
+		if path == "" {
+			path = "unknown"
+		}
 		h.log.LogAttrs(c.Request.Context(), logger.InfoLevel, "HTTP request",
 			logger.String("method", method),
 			logger.String("path", path),

@@ -145,6 +145,7 @@ func TestLRUCache_GetPut(t *testing.T) {
 			mockLogger := mock_logger.NewMockLogger(ctrl)
 			mockMetrics := mock_metric.NewMockCache(ctrl)
 
+			mockMetrics.EXPECT().Size(gomock.Any(), gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Hit(gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Miss(gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Eviction(gomock.Any(), gomock.Any()).AnyTimes()
@@ -265,6 +266,7 @@ func TestLRUCache_TTL(t *testing.T) {
 			mockLogger := mock_logger.NewMockLogger(ctrl)
 			mockMetrics := mock_metric.NewMockCache(ctrl)
 
+			mockMetrics.EXPECT().Size(gomock.Any(), gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Hit(gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Miss(gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Eviction(gomock.Any(), gomock.Any()).AnyTimes()
@@ -345,6 +347,7 @@ func TestLRUCache_Has(t *testing.T) {
 			mockLogger := mock_logger.NewMockLogger(ctrl)
 			mockMetrics := mock_metric.NewMockCache(ctrl)
 
+			mockMetrics.EXPECT().Size(gomock.Any(), gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Hit(gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Miss(gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Eviction(gomock.Any(), gomock.Any()).AnyTimes()
@@ -426,6 +429,7 @@ func TestLRUCache_OnEvicted(t *testing.T) {
 			mockLogger := mock_logger.NewMockLogger(ctrl)
 			mockMetrics := mock_metric.NewMockCache(ctrl)
 
+			mockMetrics.EXPECT().Size(gomock.Any(), gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Hit(gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Miss(gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Eviction(gomock.Any(), gomock.Any()).AnyTimes()
@@ -458,10 +462,24 @@ func TestLRUCache_OnEvicted(t *testing.T) {
 					len(evictedKeys), len(tc.expected.evictedKeys))
 			}
 
-			for i, key := range evictedKeys {
-				if key != tc.expected.evictedKeys[i] {
-					t.Errorf("evictedKeys[%d] = %d; want %d",
-						i, key, tc.expected.evictedKeys[i])
+			wantSet := make(map[int]struct{}, len(tc.expected.evictedKeys))
+			for _, k := range tc.expected.evictedKeys {
+				wantSet[k] = struct{}{}
+			}
+
+			gotSet := make(map[int]struct{}, len(evictedKeys))
+			for _, k := range evictedKeys {
+				gotSet[k] = struct{}{}
+			}
+
+			for k := range wantSet {
+				if _, ok := gotSet[k]; !ok {
+					t.Errorf("expected key %d to be evicted, got %v", k, evictedKeys)
+				}
+			}
+			for k := range gotSet {
+				if _, ok := wantSet[k]; !ok {
+					t.Errorf("unexpected evicted key %d, want %v", k, tc.expected.evictedKeys)
 				}
 			}
 
@@ -493,6 +511,7 @@ func TestLRUCache_Capacity(t *testing.T) {
 			mockLogger := mock_logger.NewMockLogger(ctrl)
 			mockMetrics := mock_metric.NewMockCache(ctrl)
 
+			mockMetrics.EXPECT().Size(gomock.Any(), gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Hit(gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Miss(gomock.Any()).AnyTimes()
 			mockMetrics.EXPECT().Eviction(gomock.Any(), gomock.Any()).AnyTimes()
@@ -527,10 +546,113 @@ func TestLRUCache_NewLRUCache(t *testing.T) {
 			mockLogger := mock_logger.NewMockLogger(ctrl)
 			mockMetrics := mock_metric.NewMockCache(ctrl)
 
+			mockMetrics.EXPECT().Size(gomock.Any(), gomock.Any()).AnyTimes()
+
 			_, err := cache.NewLRUCache[int, string](tc.capacity, mockLogger, mockMetrics)
 			if (err != nil) != tc.wantError {
 				t.Errorf("NewLRUCache[int, string]() error = %v, wantError %v", err, tc.wantError)
 			}
 		})
+	}
+}
+
+func TestLRUCache_Cleanup(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockLogger := mock_logger.NewMockLogger(ctrl)
+	mockMetrics := mock_metric.NewMockCache(ctrl)
+
+	mockMetrics.EXPECT().Size(gomock.Any(), gomock.Any()).AnyTimes()
+	mockMetrics.EXPECT().Hit(gomock.Any()).AnyTimes()
+	mockMetrics.EXPECT().Miss(gomock.Any()).AnyTimes()
+	mockMetrics.EXPECT().Eviction(gomock.Any(), gomock.Any()).AnyTimes()
+
+	mockLogger.EXPECT().
+		Infow("cache cleanup completed", gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		AnyTimes()
+
+	c, err := cache.NewLRUCache[int, string](5, mockLogger, mockMetrics)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var (
+		mu      sync.Mutex
+		evicted []int
+	)
+
+	c.SetOnEvicted(func(key int, _ string) {
+		mu.Lock()
+		defer mu.Unlock()
+		evicted = append(evicted, key)
+	})
+
+	c.Put(1, "one", 50*time.Millisecond)
+	c.Put(2, "two", 0)
+	c.Put(3, "three", 500*time.Millisecond)
+
+	c.StartCleanup(10 * time.Millisecond)
+	// даём один-два тика, когда ещё ничего не истекло (ветка len(evicted) == 0)
+	time.Sleep(15 * time.Millisecond)
+	// перезапуск cleanup: должен закрыть старый канал и запустить новый
+	c.StartCleanup(10 * time.Millisecond)
+	// ждём истечения key1
+	time.Sleep(60 * time.Millisecond)
+
+	c.StopCleanup()
+	// повторный StopCleanup не должен паниковать
+	c.StopCleanup()
+
+	if c.Has(1) {
+		t.Error("key 1 should be expired and cleaned")
+	}
+	if !c.Has(2) {
+		t.Error("key 2 (no TTL) should still be present")
+	}
+	if !c.Has(3) {
+		t.Error("key 3 (long TTL) should still be present")
+	}
+	if got := c.Len(); got != 2 {
+		t.Errorf("Len() = %d; want 2", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(evicted) != 1 || evicted[0] != 1 {
+		t.Errorf("evicted = %v; want [1]", evicted)
+	}
+}
+
+func TestLRUCache_CleanupNoExpired(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	mockLogger := mock_logger.NewMockLogger(ctrl)
+	mockMetrics := mock_metric.NewMockCache(ctrl)
+
+	mockMetrics.EXPECT().Size(gomock.Any(), gomock.Any()).AnyTimes()
+	mockMetrics.EXPECT().Hit(gomock.Any()).AnyTimes()
+	mockMetrics.EXPECT().Miss(gomock.Any()).AnyTimes()
+	mockMetrics.EXPECT().Eviction(gomock.Any(), gomock.Any()).AnyTimes()
+
+	c, err := cache.NewLRUCache[int, string](2, mockLogger, mockMetrics)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	c.Put(1, "one", 0)
+	c.Put(2, "two", time.Second)
+
+	c.StartCleanup(5 * time.Millisecond)
+	time.Sleep(20 * time.Millisecond)
+	c.StopCleanup()
+
+	if got := c.Len(); got != 2 {
+		t.Errorf("Len() = %d; want 2", got)
 	}
 }

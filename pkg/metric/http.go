@@ -25,7 +25,7 @@ func newHTTPMetrics(registry *promRegistry) *httpMetrics {
 			Name: "http_requests_total",
 			Help: "Total number of HTTP requests by method, path and status",
 		},
-		[]string{"method", "path", "status"},
+		[]string{labelMethod, labelPath, labelStatus},
 	)
 
 	slowCounter := prometheus.NewCounterVec(
@@ -33,7 +33,7 @@ func newHTTPMetrics(registry *promRegistry) *httpMetrics {
 			Name: "http_slow_requests_total",
 			Help: "Total number of slow HTTP requests by method, path and status",
 		},
-		[]string{"method", "path", "status"},
+		[]string{labelMethod, labelPath, labelStatus},
 	)
 
 	duration := prometheus.NewHistogramVec(
@@ -42,7 +42,7 @@ func newHTTPMetrics(registry *promRegistry) *httpMetrics {
 			Help:    "HTTP request duration in seconds",
 			Buckets: []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0},
 		},
-		[]string{"method", "path", "status"},
+		[]string{labelMethod, labelPath, labelStatus},
 	)
 
 	registry.registry.MustRegister(counter, slowCounter, duration)
@@ -54,33 +54,35 @@ func newHTTPMetrics(registry *promRegistry) *httpMetrics {
 	}
 }
 
+func statusClass(status int) string {
+	switch {
+	case status >= HTTPStatusInternalServerError:
+		return "5xx"
+	case status >= HTTPStatusBadRequest:
+		return "4xx"
+	default:
+		return "2xx"
+	}
+}
+
 func (m *httpMetrics) Request(
 	method, path string,
 	status int,
 	duration time.Duration,
 ) {
-	statusClass := "2xx"
-	if status >= HTTPStatusBadRequest {
-		statusClass = "4xx"
-	} else if status >= HTTPStatusInternalServerError {
-		statusClass = "5xx"
-	}
-	m.requestCounter.WithLabelValues(method, path, statusClass).Add(1)
-	m.durationHistogram.WithLabelValues(method, path, statusClass).Observe(duration.Seconds())
+	sc := statusClass(status)
+	m.requestCounter.WithLabelValues(method, path, sc).Add(1)
+	m.durationHistogram.WithLabelValues(method, path, sc).Observe(duration.Seconds())
 }
 
+// SlowRequest increments the slow-request counter. Does NOT observe duration again —
+// slow requests are a subset of all requests already observed by Request.
 func (m *httpMetrics) SlowRequest(
 	method, path string,
 	status int,
 	duration time.Duration,
 ) {
-	statusClass := "2xx"
-	if status >= HTTPStatusBadRequest {
-		statusClass = "4xx"
-	} else if status >= HTTPStatusInternalServerError {
-		statusClass = "5xx"
-	}
-
-	m.slowRequestCounter.WithLabelValues(method, path, statusClass).Add(1)
-	m.durationHistogram.WithLabelValues(method, path, statusClass).Observe(duration.Seconds())
+	_ = duration
+	sc := statusClass(status)
+	m.slowRequestCounter.WithLabelValues(method, path, sc).Add(1)
 }

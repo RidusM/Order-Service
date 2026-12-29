@@ -214,12 +214,31 @@ func initKafkaComponents(
 	log logger.Logger,
 	metrics metric.Factory,
 ) error {
-	kafkaReader, err := kafka.NewKafkaReader(cfg.Kafka, log.With("component", "kafka reader"))
+	kafkaReader, err := kafka.NewKafkaReader(
+		cfg.Kafka,
+		log.With("component", "kafka reader"),
+	)
 	if err != nil {
 		return fmt.Errorf("app.initKafkaComponents: kafka reader creation: %w", err)
 	}
 
-	deadLetterQueue, err := dlq.NewDLQ(cfg.DLQ, log.With("component", "dlq"), metrics.DLQ())
+	dlqKafkaCfg := cfg.Kafka
+	dlqKafkaCfg.Topic = cfg.DLQ.Topic
+	dlqKafkaCfg.GroupID = cfg.Kafka.GroupID
+
+	dlqReader, err := kafka.NewKafkaReader(
+		dlqKafkaCfg,
+		log.With("component", "dlq reader"),
+	)
+	if err != nil {
+		return fmt.Errorf("app.initKafkaComponents: dlq reader creation: %w", err)
+	}
+
+	deadLetterQueue, err := dlq.NewDLQ(
+		cfg.DLQ,
+		log.With("component", "dlq"),
+		metrics.DLQ(),
+	)
 	if err != nil {
 		return fmt.Errorf("app.initKafkaComponents: dead letter queue creation: %w", err)
 	}
@@ -236,7 +255,7 @@ func initKafkaComponents(
 	})
 
 	dlqProcessor := kafkat.NewDLQProcessor(
-		kafkaReader,
+		dlqReader,
 		deadLetterQueue,
 		orderService,
 		cfg.DLQ.MaxRetryCount,

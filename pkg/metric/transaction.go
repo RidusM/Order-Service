@@ -21,7 +21,7 @@ func newTransactionMetrics(registry *promRegistry) *transactionMetrics {
 			Help:    "Duration of database transactions in seconds",
 			Buckets: []float64{0.01, 0.05, 0.1, 0.2, 0.5, 1.0, 2.0, 5.0},
 		},
-		[]string{"operation"},
+		[]string{labelOperation},
 	)
 
 	retries := prometheus.NewCounterVec(
@@ -29,7 +29,7 @@ func newTransactionMetrics(registry *promRegistry) *transactionMetrics {
 			Name: "db_transaction_retries_total",
 			Help: "Total number of transaction retries",
 		},
-		[]string{"operation"},
+		[]string{labelOperation},
 	)
 
 	failures := prometheus.NewCounterVec(
@@ -37,7 +37,7 @@ func newTransactionMetrics(registry *promRegistry) *transactionMetrics {
 			Name: "db_transaction_failures_total",
 			Help: "Total number of failed transactions",
 		},
-		[]string{"operation"},
+		[]string{labelOperation},
 	)
 
 	registry.registry.MustRegister(duration, retries, failures)

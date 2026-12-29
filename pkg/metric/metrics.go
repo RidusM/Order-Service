@@ -37,6 +37,7 @@ type (
 		MessageProcessed(topic string, partition int)
 		MessageFailed(topic string, partition int, reason string)
 		ConsumerGroupLag(topic string, partition int, lag int64)
+		ObserveProcessing(topic string, partition int, result string, d time.Duration)
 	}
 
 	DLQ interface {

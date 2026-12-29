@@ -100,8 +100,8 @@ func (a *Adapter) LogAttrs(ctx context.Context, level Level, msg string, attrs .
 	logger.Log(zapLevel, msg, toZapFieldsFromAttrs(attrs)...)
 }
 
-func (a *Adapter) Level() Level {
-	return InfoLevel
+func (l *ZapLogger) Level() zapcore.Level {
+	return l.level
 }
 
 func (a *Adapter) GenerateRequestID() string {

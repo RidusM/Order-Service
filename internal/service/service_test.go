@@ -914,3 +914,690 @@ func TestOrderService_GetOrder(t *testing.T) {
 		})
 	}
 }
+
+func TestNewOrderService_OnEvictedCallback(t *testing.T) {
+	t.Parallel()
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	orderRepo := mock_repository.NewMockOrderRepository(ctrl)
+	deliveryRepo := mock_repository.NewMockDeliveryRepository(ctrl)
+	paymentRepo := mock_repository.NewMockPaymentRepository(ctrl)
+	itemRepo := mock_repository.NewMockItemRepository(ctrl)
+	txManager := mock_transaction.NewMockManager(ctrl)
+	logger := mock_logger.NewMockLogger(ctrl)
+	cache := mock_cache.NewMockCache[uuid.UUID, *entity.Order](ctrl)
+
+	var evictedCb func(key uuid.UUID, value *entity.Order)
+
+	cache.EXPECT().
+		SetOnEvicted(gomock.Any()).
+		Do(func(fn func(uuid.UUID, *entity.Order)) {
+			evictedCb = fn
+		}).
+		Times(1)
+
+	logger.EXPECT().
+		Infow("cache eviction", gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).
+		Times(1)
+
+	_ = service.NewOrderService(
+		deliveryRepo,
+		itemRepo,
+		orderRepo,
+		paymentRepo,
+		txManager,
+		logger,
+		cache,
+		time.Minute,
+	)
+
+	if evictedCb == nil {
+		t.Fatal("SetOnEvicted callback was not registered")
+	}
+	evictedCb(uuid.New(), &entity.Order{})
+}
+
+func TestOrderService_CreateOrder_CheckDuplicateError(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dbErr := errors.New("db error")
+
+	ctrl := gomock.NewController(t)
+	defer ctrl.Finish()
+
+	order := generateFakeOrder()
+
+	orderRepo := mock_repository.NewMockOrderRepository(ctrl)
+	deliveryRepo := mock_repository.NewMockDeliveryRepository(ctrl)
+	paymentRepo := mock_repository.NewMockPaymentRepository(ctrl)
+	itemRepo := mock_repository.NewMockItemRepository(ctrl)
+	txManager := mock_transaction.NewMockManager(ctrl)
+	logger := mock_logger.NewMockLogger(ctrl)
+	cache := mock_cache.NewMockCache[uuid.UUID, *entity.Order](ctrl)
+
+	cache.EXPECT().SetOnEvicted(gomock.Any()).AnyTimes()
+	logger.EXPECT().Ctx(gomock.Any()).Return(logger).AnyTimes()
+
+	orderRepo.EXPECT().
+		GetByOrderUID(ctx, order.OrderUID).
+		Return(nil, dbErr).
+		Times(1)
+
+	s := service.NewOrderService(
+		deliveryRepo,
+		itemRepo,
+		orderRepo,
+		paymentRepo,
+		txManager,
+		logger,
+		cache,
+		time.Minute,
+	)
+
+	res, err := s.CreateOrder(ctx, order)
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !errors.Is(err, dbErr) {
+		t.Fatalf("expected wrapped db error, got %v", err)
+	}
+	if res != nil {
+		t.Fatalf("expected nil order, got %v", res)
+	}
+}
+
+func TestOrderService_CreateOrder_TxRepoErrors(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dbErr := errors.New("repo create error")
+
+	testCases := []struct {
+		desc  string
+		setup func(
+			orderRepo *mock_repository.MockOrderRepository,
+			deliveryRepo *mock_repository.MockDeliveryRepository,
+			paymentRepo *mock_repository.MockPaymentRepository,
+			itemRepo *mock_repository.MockItemRepository,
+			txManager *mock_transaction.MockManager,
+			logger *mock_logger.MockLogger,
+			order *entity.Order,
+		)
+	}{
+		{
+			desc: "OrderRepoCreateError",
+			setup: func(
+				orderRepo *mock_repository.MockOrderRepository,
+				_ *mock_repository.MockDeliveryRepository,
+				_ *mock_repository.MockPaymentRepository,
+				_ *mock_repository.MockItemRepository,
+				txManager *mock_transaction.MockManager,
+				logger *mock_logger.MockLogger,
+				order *entity.Order,
+			) {
+				logger.EXPECT().
+					LogAttrs(ctx, gomock.Any(), "create order started", gomock.Any()).
+					Times(1)
+
+				txManager.EXPECT().
+					ExecuteInTransaction(ctx, "CreateOrder", gomock.Any()).
+					DoAndReturn(func(
+						_ context.Context,
+						_ string,
+						txFunc func(postgres.QueryExecuter) error,
+					) error {
+						return txFunc(nil)
+					}).
+					Times(1)
+
+				orderRepo.EXPECT().
+					Create(ctx, nil, gomock.Eq(order)).
+					Return(nil, dbErr).
+					Times(1)
+
+				logger.EXPECT().
+					LogAttrs(ctx, gomock.Any(), "order creation failed", gomock.Any()).
+					Times(1)
+			},
+		},
+		{
+			desc: "DeliveryRepoCreateError",
+			setup: func(
+				orderRepo *mock_repository.MockOrderRepository,
+				deliveryRepo *mock_repository.MockDeliveryRepository,
+				_ *mock_repository.MockPaymentRepository,
+				_ *mock_repository.MockItemRepository,
+				txManager *mock_transaction.MockManager,
+				logger *mock_logger.MockLogger,
+				order *entity.Order,
+			) {
+				logger.EXPECT().
+					LogAttrs(ctx, gomock.Any(), "create order started", gomock.Any()).
+					Times(1)
+
+				txManager.EXPECT().
+					ExecuteInTransaction(ctx, "CreateOrder", gomock.Any()).
+					DoAndReturn(func(
+						_ context.Context,
+						_ string,
+						txFunc func(postgres.QueryExecuter) error,
+					) error {
+						return txFunc(nil)
+					}).
+					Times(1)
+
+				orderRepo.EXPECT().
+					Create(ctx, nil, gomock.Eq(order)).
+					Return(order, nil).
+					Times(1)
+
+				deliveryRepo.EXPECT().
+					Create(ctx, nil, order.OrderUID, gomock.Eq(order.Delivery)).
+					Return(nil, dbErr).
+					Times(1)
+
+				logger.EXPECT().
+					LogAttrs(ctx, gomock.Any(), "order creation failed", gomock.Any()).
+					Times(1)
+			},
+		},
+		{
+			desc: "PaymentRepoCreateError",
+			setup: func(
+				orderRepo *mock_repository.MockOrderRepository,
+				deliveryRepo *mock_repository.MockDeliveryRepository,
+				paymentRepo *mock_repository.MockPaymentRepository,
+				_ *mock_repository.MockItemRepository,
+				txManager *mock_transaction.MockManager,
+				logger *mock_logger.MockLogger,
+				order *entity.Order,
+			) {
+				logger.EXPECT().
+					LogAttrs(ctx, gomock.Any(), "create order started", gomock.Any()).
+					Times(1)
+
+				txManager.EXPECT().
+					ExecuteInTransaction(ctx, "CreateOrder", gomock.Any()).
+					DoAndReturn(func(
+						_ context.Context,
+						_ string,
+						txFunc func(postgres.QueryExecuter) error,
+					) error {
+						return txFunc(nil)
+					}).
+					Times(1)
+
+				orderRepo.EXPECT().
+					Create(ctx, nil, gomock.Eq(order)).
+					Return(order, nil).
+					Times(1)
+
+				deliveryRepo.EXPECT().
+					Create(ctx, nil, order.OrderUID, gomock.Eq(order.Delivery)).
+					Return(order.Delivery, nil).
+					Times(1)
+
+				paymentRepo.EXPECT().
+					Create(ctx, nil, order.OrderUID, gomock.Eq(order.Payment)).
+					Return(nil, dbErr).
+					Times(1)
+
+				logger.EXPECT().
+					LogAttrs(ctx, gomock.Any(), "order creation failed", gomock.Any()).
+					Times(1)
+			},
+		},
+		{
+			desc: "ItemRepoCreateError",
+			setup: func(
+				orderRepo *mock_repository.MockOrderRepository,
+				deliveryRepo *mock_repository.MockDeliveryRepository,
+				paymentRepo *mock_repository.MockPaymentRepository,
+				itemRepo *mock_repository.MockItemRepository,
+				txManager *mock_transaction.MockManager,
+				logger *mock_logger.MockLogger,
+				order *entity.Order,
+			) {
+				logger.EXPECT().
+					LogAttrs(ctx, gomock.Any(), "create order started", gomock.Any()).
+					Times(1)
+
+				txManager.EXPECT().
+					ExecuteInTransaction(ctx, "CreateOrder", gomock.Any()).
+					DoAndReturn(func(
+						_ context.Context,
+						_ string,
+						txFunc func(postgres.QueryExecuter) error,
+					) error {
+						return txFunc(nil)
+					}).
+					Times(1)
+
+				orderRepo.EXPECT().
+					Create(ctx, nil, gomock.Eq(order)).
+					Return(order, nil).
+					Times(1)
+
+				deliveryRepo.EXPECT().
+					Create(ctx, nil, order.OrderUID, gomock.Eq(order.Delivery)).
+					Return(order.Delivery, nil).
+					Times(1)
+
+				paymentRepo.EXPECT().
+					Create(ctx, nil, order.OrderUID, gomock.Eq(order.Payment)).
+					Return(order.Payment, nil).
+					Times(1)
+
+				itemRepo.EXPECT().
+					Create(ctx, nil, gomock.Eq(order.OrderUID), gomock.Eq(order.Items)).
+					Return(dbErr).
+					Times(1)
+
+				logger.EXPECT().
+					LogAttrs(ctx, gomock.Any(), "order creation failed", gomock.Any()).
+					Times(1)
+			},
+		},
+	}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			t.Parallel()
+
+			ctrl := gomock.NewController(t)
+			defer ctrl.Finish()
+
+			order := generateFakeOrder()
+
+			orderRepo := mock_repository.NewMockOrderRepository(ctrl)
+			deliveryRepo := mock_repository.NewMockDeliveryRepository(ctrl)
+			paymentRepo := mock_repository.NewMockPaymentRepository(ctrl)
+			itemRepo := mock_repository.NewMockItemRepository(ctrl)
+			txManager := mock_transaction.NewMockManager(ctrl)
+			logger := mock_logger.NewMockLogger(ctrl)
+			cache := mock_cache.NewMockCache[uuid.UUID, *entity.Order](ctrl)
+
+			cache.EXPECT().SetOnEvicted(gomock.Any()).AnyTimes()
+			logger.EXPECT().Ctx(gomock.Any()).Return(logger).AnyTimes()
+
+			orderRepo.EXPECT().
+				GetByOrderUID(ctx, order.OrderUID).
+				Return(nil, entity.ErrDataNotFound).
+				Times(1)
+
+			tc.setup(
+				orderRepo,
+				deliveryRepo,
+				paymentRepo,
+				itemRepo,
+				txManager,
+				logger,
+				order,
+			)
+
+			s := service.NewOrderService(
+				deliveryRepo,
+				itemRepo,
+				orderRepo,
+				paymentRepo,
+				txManager,
+				logger,
+				cache,
+				time.Minute,
+			)
+
+			res, err := s.CreateOrder(ctx, order)
+			if err == nil {
+				t.Fatal("expected error, got nil")
+			}
+			if res != nil {
+				t.Fatalf("expected nil order, got %v", res)
+			}
+		})
+	}
+}
+
+func TestOrderService_GetOrder_ExtraBranches(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("IncompleteOrderInCache", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		order := generateFakeOrder()
+		incomplete := *order
+		incomplete.Delivery = nil
+
+		orderRepo := mock_repository.NewMockOrderRepository(ctrl)
+		deliveryRepo := mock_repository.NewMockDeliveryRepository(ctrl)
+		paymentRepo := mock_repository.NewMockPaymentRepository(ctrl)
+		itemRepo := mock_repository.NewMockItemRepository(ctrl)
+		txManager := mock_transaction.NewMockManager(ctrl)
+		logger := mock_logger.NewMockLogger(ctrl)
+		cache := mock_cache.NewMockCache[uuid.UUID, *entity.Order](ctrl)
+
+		cache.EXPECT().SetOnEvicted(gomock.Any()).AnyTimes()
+		logger.EXPECT().Ctx(gomock.Any()).Return(logger).AnyTimes()
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "get order requested", gomock.Any()).
+			Times(1)
+
+		cache.EXPECT().Get(order.OrderUID).
+			Return(&incomplete, true).
+			Times(1)
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "cache contains incomplete order, fetching from DB", gomock.Any()).
+			Times(1)
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "cache miss", gomock.Any()).
+			Times(1)
+
+		orderRepo.EXPECT().
+			GetByOrderUID(gomock.Any(), order.OrderUID).
+			Return(order, nil).
+			Times(1)
+
+		deliveryRepo.EXPECT().
+			GetByOrderUID(gomock.Any(), order.OrderUID).
+			Return(order.Delivery, nil).
+			Times(1)
+
+		paymentRepo.EXPECT().
+			GetByOrderUID(gomock.Any(), order.OrderUID).
+			Return(order.Payment, nil).
+			Times(1)
+
+		itemRepo.EXPECT().
+			GetListByOrderUID(gomock.Any(), order.OrderUID).
+			Return(order.Items, nil).
+			Times(1)
+
+		cache.EXPECT().
+			Put(order.OrderUID, gomock.Eq(order), gomock.Any()).
+			Times(1)
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "order served from database", gomock.Any()).
+			Times(1)
+
+		s := service.NewOrderService(
+			deliveryRepo,
+			itemRepo,
+			orderRepo,
+			paymentRepo,
+			txManager,
+			logger,
+			cache,
+			time.Minute,
+		)
+
+		res, err := s.GetOrder(ctx, order.OrderUID)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if res == nil {
+			t.Fatal("expected non-nil order")
+		}
+	})
+
+	t.Run("ComponentRepositoryError", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		order := generateFakeOrder()
+
+		orderRepo := mock_repository.NewMockOrderRepository(ctrl)
+		deliveryRepo := mock_repository.NewMockDeliveryRepository(ctrl)
+		paymentRepo := mock_repository.NewMockPaymentRepository(ctrl)
+		itemRepo := mock_repository.NewMockItemRepository(ctrl)
+		txManager := mock_transaction.NewMockManager(ctrl)
+		logger := mock_logger.NewMockLogger(ctrl)
+		cache := mock_cache.NewMockCache[uuid.UUID, *entity.Order](ctrl)
+
+		cache.EXPECT().SetOnEvicted(gomock.Any()).AnyTimes()
+		logger.EXPECT().Ctx(gomock.Any()).Return(logger).AnyTimes()
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "get order requested", gomock.Any()).
+			Times(1)
+
+		cache.EXPECT().Get(order.OrderUID).
+			Return(nil, false).
+			Times(1)
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "cache miss", gomock.Any()).
+			Times(1)
+
+		orderRepo.EXPECT().
+			GetByOrderUID(gomock.Any(), order.OrderUID).
+			Return(order, nil).
+			Times(1)
+
+		deliveryRepo.EXPECT().
+			GetByOrderUID(gomock.Any(), order.OrderUID).
+			Return(nil, errors.New("delivery db error")).
+			Times(1)
+
+		paymentRepo.EXPECT().
+			GetByOrderUID(gomock.Any(), order.OrderUID).
+			Return(order.Payment, nil).
+			Times(1)
+
+		itemRepo.EXPECT().
+			GetListByOrderUID(gomock.Any(), order.OrderUID).
+			Return(order.Items, nil).
+			Times(1)
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "failed to get order from database", gomock.Any()).
+			Times(1)
+
+		s := service.NewOrderService(
+			deliveryRepo,
+			itemRepo,
+			orderRepo,
+			paymentRepo,
+			txManager,
+			logger,
+			cache,
+			time.Minute,
+		)
+
+		res, err := s.GetOrder(ctx, order.OrderUID)
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if res != nil {
+			t.Fatalf("expected nil order, got %v", res)
+		}
+	})
+}
+
+func TestOrderService_RestoreCache(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	t.Run("GetAllUIDsError", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		orderRepo := mock_repository.NewMockOrderRepository(ctrl)
+		deliveryRepo := mock_repository.NewMockDeliveryRepository(ctrl)
+		paymentRepo := mock_repository.NewMockPaymentRepository(ctrl)
+		itemRepo := mock_repository.NewMockItemRepository(ctrl)
+		txManager := mock_transaction.NewMockManager(ctrl)
+		logger := mock_logger.NewMockLogger(ctrl)
+		cache := mock_cache.NewMockCache[uuid.UUID, *entity.Order](ctrl)
+
+		cache.EXPECT().SetOnEvicted(gomock.Any()).AnyTimes()
+		logger.EXPECT().Ctx(gomock.Any()).Return(logger).AnyTimes()
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "starting cache restoration from database", gomock.Any()).
+			Times(1)
+
+		orderRepo.EXPECT().
+			GetAllOrderUIDs(gomock.Any()).
+			Return(nil, errors.New("get all uids error")).
+			Times(1)
+
+		s := service.NewOrderService(
+			deliveryRepo,
+			itemRepo,
+			orderRepo,
+			paymentRepo,
+			txManager,
+			logger,
+			cache,
+			time.Minute,
+		)
+
+		if err := s.RestoreCache(ctx); err == nil {
+			t.Fatal("expected error, got nil")
+		}
+	})
+
+	t.Run("EmptyDB", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		orderRepo := mock_repository.NewMockOrderRepository(ctrl)
+		deliveryRepo := mock_repository.NewMockDeliveryRepository(ctrl)
+		paymentRepo := mock_repository.NewMockPaymentRepository(ctrl)
+		itemRepo := mock_repository.NewMockItemRepository(ctrl)
+		txManager := mock_transaction.NewMockManager(ctrl)
+		logger := mock_logger.NewMockLogger(ctrl)
+		cache := mock_cache.NewMockCache[uuid.UUID, *entity.Order](ctrl)
+
+		cache.EXPECT().SetOnEvicted(gomock.Any()).AnyTimes()
+		logger.EXPECT().Ctx(gomock.Any()).Return(logger).AnyTimes()
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "starting cache restoration from database", gomock.Any()).
+			Times(1)
+
+		orderRepo.EXPECT().
+			GetAllOrderUIDs(gomock.Any()).
+			Return([]uuid.UUID{}, nil).
+			Times(1)
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "no orders in database to restore cache", gomock.Any()).
+			Times(1)
+
+		s := service.NewOrderService(
+			deliveryRepo,
+			itemRepo,
+			orderRepo,
+			paymentRepo,
+			txManager,
+			logger,
+			cache,
+			time.Minute,
+		)
+
+		if err := s.RestoreCache(ctx); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("RestoreFullAndSkipFailed", func(t *testing.T) {
+		t.Parallel()
+
+		ctrl := gomock.NewController(t)
+		defer ctrl.Finish()
+
+		fullOrder := generateFakeOrder()
+		failedUID := uuid.New()
+
+		orderRepo := mock_repository.NewMockOrderRepository(ctrl)
+		deliveryRepo := mock_repository.NewMockDeliveryRepository(ctrl)
+		paymentRepo := mock_repository.NewMockPaymentRepository(ctrl)
+		itemRepo := mock_repository.NewMockItemRepository(ctrl)
+		txManager := mock_transaction.NewMockManager(ctrl)
+		logger := mock_logger.NewMockLogger(ctrl)
+		cache := mock_cache.NewMockCache[uuid.UUID, *entity.Order](ctrl)
+
+		cache.EXPECT().SetOnEvicted(gomock.Any()).AnyTimes()
+		logger.EXPECT().Ctx(gomock.Any()).Return(logger).AnyTimes()
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "starting cache restoration from database", gomock.Any()).
+			Times(1)
+
+		orderRepo.EXPECT().
+			GetAllOrderUIDs(gomock.Any()).
+			Return([]uuid.UUID{fullOrder.OrderUID, failedUID}, nil).
+			Times(1)
+
+		orderRepo.EXPECT().
+			GetByOrderUID(gomock.Any(), fullOrder.OrderUID).
+			Return(fullOrder, nil).
+			Times(1)
+
+		deliveryRepo.EXPECT().
+			GetByOrderUID(gomock.Any(), fullOrder.OrderUID).
+			Return(fullOrder.Delivery, nil).
+			Times(1)
+
+		paymentRepo.EXPECT().
+			GetByOrderUID(gomock.Any(), fullOrder.OrderUID).
+			Return(fullOrder.Payment, nil).
+			Times(1)
+
+		itemRepo.EXPECT().
+			GetListByOrderUID(gomock.Any(), fullOrder.OrderUID).
+			Return(fullOrder.Items, nil).
+			Times(1)
+
+		cache.EXPECT().
+			Put(fullOrder.OrderUID, gomock.Eq(fullOrder), time.Minute).
+			Times(1)
+
+		orderRepo.EXPECT().
+			GetByOrderUID(gomock.Any(), failedUID).
+			Return(nil, errors.New("fetch error")).
+			Times(1)
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "failed to fetch order for cache restoration", gomock.Any()).
+			Times(1)
+
+		logger.EXPECT().
+			LogAttrs(ctx, gomock.Any(), "cache restoration finished", gomock.Any()).
+			Times(1)
+
+		s := service.NewOrderService(
+			deliveryRepo,
+			itemRepo,
+			orderRepo,
+			paymentRepo,
+			txManager,
+			logger,
+			cache,
+			time.Minute,
+		)
+
+		if err := s.RestoreCache(ctx); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+}

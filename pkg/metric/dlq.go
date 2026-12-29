@@ -18,7 +18,7 @@ func newDLQMetrics(registry *promRegistry) *dlqMetrics {
 			Name: "dlq_messages_sent_total",
 			Help: "Total number of messages sent to the Dead Letter Queue",
 		},
-		[]string{"dlq_topic", "original_topic"},
+		[]string{"dlq_topic", labelReason},
 	)
 
 	retryHist := prometheus.NewHistogramVec(
@@ -35,7 +35,7 @@ func newDLQMetrics(registry *promRegistry) *dlqMetrics {
 			Name: "dlq_errors_total",
 			Help: "Total number of errors related to DLQ operations (e.g. send failure)",
 		},
-		[]string{"dlq_topic", "reason"},
+		[]string{"dlq_topic", labelReason},
 	)
 
 	registry.registry.MustRegister(sent, retryHist, errors)

@@ -14,6 +14,11 @@ const (
 	_removePreallocSize = 10
 )
 
+type evictedItem[K comparable, V any] struct {
+	key   K
+	value V
+}
+
 type LRUCache[K comparable, V any] struct {
 	cache   map[K]*list.Element
 	lruList *list.List
@@ -41,7 +46,6 @@ func NewLRUCache[K comparable, V any](
 	if capacity <= 0 {
 		return nil, fmt.Errorf("cache.NewLRUCache: capacity must be positive, got %d", capacity)
 	}
-
 	return &LRUCache[K, V]{
 		capacity: capacity,
 		cache:    make(map[K]*list.Element),
@@ -55,11 +59,11 @@ func (c *LRUCache[K, V]) Get(key K) (V, bool) {
 	var zero V
 
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
 
 	elem, ok := c.cache[key]
 	if !ok {
 		c.metrics.Miss("order")
+		c.mutex.Unlock()
 		return zero, false
 	}
 
@@ -68,46 +72,62 @@ func (c *LRUCache[K, V]) Get(key K) (V, bool) {
 		c.log.Errorw("cache contains value of unexpected type",
 			"type", fmt.Sprintf("%T", elem.Value),
 		)
-		c.removeElement(elem)
+		evicted, hasEvicted := c.removeElementLocked(elem)
 		c.metrics.Miss("order")
+		c.metrics.Size("order", c.lruList.Len())
+		onEvicted := c.onEvicted
+		c.mutex.Unlock()
+		if hasEvicted && onEvicted != nil {
+			onEvicted(evicted.key, evicted.value)
+		}
 		return zero, false
 	}
 
 	if !entry.expires.IsZero() && time.Now().After(entry.expires) {
-		c.removeElement(elem)
+		evicted, hasEvicted := c.removeElementLocked(elem)
 		c.metrics.Miss("order")
+		c.metrics.Size("order", c.lruList.Len())
+		onEvicted := c.onEvicted
+		c.mutex.Unlock()
+		if hasEvicted && onEvicted != nil {
+			onEvicted(evicted.key, evicted.value)
+		}
 		return zero, false
 	}
 
 	c.lruList.MoveToFront(elem)
 	c.metrics.Hit("order")
+	value := entry.value
+	c.mutex.Unlock()
 
-	return entry.value, true
+	return value, true
 }
 
 func (c *LRUCache[K, V]) Put(key K, value V, ttl time.Duration) {
-	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
 	var expires time.Time
-
 	if ttl > 0 {
 		expires = time.Now().Add(ttl)
 	}
+
+	c.mutex.Lock()
 
 	if elem, ok := c.cache[key]; ok {
 		if entry, exist := elem.Value.(*entry[K, V]); exist {
 			c.lruList.MoveToFront(elem)
 			entry.value = value
 			entry.expires = expires
+			c.mutex.Unlock()
 			return
 		}
 		c.lruList.Remove(elem)
 		delete(c.cache, key)
 	}
 
+	var evicted evictedItem[K, V]
+	var hasEvicted bool
+
 	if c.lruList.Len() >= c.capacity {
-		c.removeOldest()
+		evicted, hasEvicted = c.removeOldestLocked()
 	}
 
 	e := &entry[K, V]{
@@ -117,6 +137,13 @@ func (c *LRUCache[K, V]) Put(key K, value V, ttl time.Duration) {
 	}
 	elem := c.lruList.PushFront(e)
 	c.cache[key] = elem
+	c.metrics.Size("order", c.lruList.Len())
+	onEvicted := c.onEvicted
+	c.mutex.Unlock()
+
+	if hasEvicted && onEvicted != nil {
+		onEvicted(evicted.key, evicted.value)
+	}
 }
 
 func (c *LRUCache[K, V]) Has(key K) bool {
@@ -127,12 +154,10 @@ func (c *LRUCache[K, V]) Has(key K) bool {
 	if !ok {
 		return false
 	}
-
 	entry, ok := elem.Value.(*entry[K, V])
 	if !ok {
 		return false
 	}
-
 	return entry.expires.IsZero() || time.Now().Before(entry.expires)
 }
 
@@ -147,42 +172,38 @@ func (c *LRUCache[K, V]) Capacity() int {
 }
 
 func (c *LRUCache[K, V]) Purge() {
-	var evicted []struct {
-		key   K
-		value V
-	}
+	var evicted []evictedItem[K, V]
 
 	c.mutex.Lock()
 	for key, elem := range c.cache {
 		if entry, ok := elem.Value.(*entry[K, V]); ok {
-			evicted = append(evicted, struct {
-				key   K
-				value V
-			}{key, entry.value})
+			evicted = append(evicted, evictedItem[K, V]{key, entry.value})
 		}
 	}
 	c.lruList.Init()
 	clear(c.cache)
+	c.metrics.Size("order", 0)
+	onEvicted := c.onEvicted
 	c.mutex.Unlock()
 
-	for _, item := range evicted {
-		if c.onEvicted != nil {
-			c.onEvicted(item.key, item.value)
+	if onEvicted != nil {
+		for _, item := range evicted {
+			onEvicted(item.key, item.value)
 		}
 	}
 }
 
 func (c *LRUCache[K, V]) StartCleanup(interval time.Duration) {
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
-
 	if c.cleanupStop != nil {
 		close(c.cleanupStop)
 	}
-
 	c.cleanupInterval = interval
-	c.cleanupStop = make(chan struct{})
-	go c.runCleanup()
+	stopCh := make(chan struct{})
+	c.cleanupStop = stopCh
+	c.mutex.Unlock()
+
+	go c.runCleanup(interval, stopCh)
 }
 
 func (c *LRUCache[K, V]) StopCleanup() {
@@ -194,15 +215,15 @@ func (c *LRUCache[K, V]) StopCleanup() {
 	c.mutex.Unlock()
 }
 
-func (c *LRUCache[K, V]) runCleanup() {
-	ticker := time.NewTicker(c.cleanupInterval)
+func (c *LRUCache[K, V]) runCleanup(interval time.Duration, stopCh <-chan struct{}) {
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for {
 		select {
 		case <-ticker.C:
 			c.cleanupExpired()
-		case <-c.cleanupStop:
+		case <-stopCh:
 			return
 		}
 	}
@@ -210,10 +231,8 @@ func (c *LRUCache[K, V]) runCleanup() {
 
 func (c *LRUCache[K, V]) cleanupExpired() {
 	c.mutex.Lock()
-	defer c.mutex.Unlock()
 
 	now := time.Now()
-	removed := 0
 	toRemove := make([]*list.Element, 0, _removePreallocSize)
 
 	for _, elem := range c.cache {
@@ -221,49 +240,65 @@ func (c *LRUCache[K, V]) cleanupExpired() {
 		if !ok {
 			continue
 		}
-
 		if entry.expires.IsZero() {
 			continue
 		}
-
 		if now.After(entry.expires) {
 			toRemove = append(toRemove, elem)
 		}
 	}
 
+	evicted := make([]evictedItem[K, V], 0, len(toRemove))
 	for _, elem := range toRemove {
-		c.removeElement(elem)
-		removed++
+		if item, ok := c.removeElementLocked(elem); ok {
+			evicted = append(evicted, item)
+		}
 	}
 
-	if removed > 0 {
+	remaining := c.lruList.Len()
+	if len(evicted) > 0 {
+		c.metrics.Size("order", remaining)
+	}
+
+	onEvicted := c.onEvicted
+	c.mutex.Unlock()
+
+	if onEvicted != nil {
+		for _, item := range evicted {
+			onEvicted(item.key, item.value)
+		}
+	}
+
+	if len(evicted) > 0 {
 		c.log.Infow("cache cleanup completed",
-			"removed", removed,
-			"remaining", c.lruList.Len(),
+			"removed", len(evicted),
+			"remaining", remaining,
 		)
 	}
 }
 
-func (c *LRUCache[K, V]) removeOldest() {
-	if elem := c.lruList.Back(); elem != nil {
-		c.removeElement(elem)
+func (c *LRUCache[K, V]) removeOldestLocked() (evictedItem[K, V], bool) {
+	elem := c.lruList.Back()
+	if elem == nil {
+		return evictedItem[K, V]{}, false
 	}
+	return c.removeElementLocked(elem)
 }
 
-func (c *LRUCache[K, V]) removeElement(elem *list.Element) {
+// removeElementLocked must be called with mutex held.
+// Returns the evicted item; caller fires onEvicted after releasing lock.
+func (c *LRUCache[K, V]) removeElementLocked(elem *list.Element) (evictedItem[K, V], bool) {
 	c.lruList.Remove(elem)
 	entry, ok := elem.Value.(*entry[K, V])
 	if !ok {
 		c.log.Errorw("cache contains value of unexpected type",
 			"type", fmt.Sprintf("%T", elem.Value),
 		)
-		return
+		return evictedItem[K, V]{}, false
 	}
 	delete(c.cache, entry.key)
-	if c.onEvicted != nil {
-		c.onEvicted(entry.key, entry.value)
-	}
 	c.metrics.Eviction("order", "lru")
+	return evictedItem[K, V]{key: entry.key, value: entry.value}, true
 }
 
 func (c *LRUCache[K, V]) SetOnEvicted(onEvicted func(key K, value V)) {
